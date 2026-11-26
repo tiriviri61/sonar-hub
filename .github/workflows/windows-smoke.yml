@@ -101,6 +101,19 @@ jobs:
             if ($settings.universalDarkMode -ne $false -or !$settings.automaticUpdates) { throw 'Existing settings were lost' }
           }
 
+          function Wait-ForProfile {
+            $deadline = [DateTime]::UtcNow.AddSeconds(12)
+            do {
+              try {
+                Assert-Profile
+                return
+              } catch {
+                if ([DateTime]::UtcNow -ge $deadline) { throw }
+                Start-Sleep -Milliseconds 300
+              }
+            } while ($true)
+          }
+
           function Wait-ForRequest([bool]$Authenticated) {
             $deadline = [DateTime]::UtcNow.AddSeconds(28)
             do {
@@ -143,7 +156,7 @@ jobs:
             node $fixture seed
             if ($LASTEXITCODE -ne 0) { throw 'Could not seed the 7.2.10 profile' }
             Wait-ForRequest $true
-            Assert-Profile
+            Wait-ForProfile
             Remove-Item -LiteralPath $allowCookie, $requests
             Write-Host '7.2.10 created a local account, preference, two tabs and persistent login cookie.'
 
@@ -168,7 +181,7 @@ jobs:
               Write-Host '7.2.10 downloaded 7.2.11 directly from GitHub and the UI restart button installed it and relaunched Sonar Hub.'
             }
             Wait-ForRequest $true
-            Assert-Profile
+            Wait-ForProfile
             Write-Host 'The local account, original preference, both tab URLs and order, selected tab, and login cookie survived the 7.2.10 to 7.2.11 upgrade.'
           } catch {
             if (Test-Path $mainLog) { Get-Content -LiteralPath $mainLog -Tail 30 }
