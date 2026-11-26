@@ -1,51 +1,180 @@
 name: Windows installer smoke test
+run-name: Windows updater test (${{ inputs.mode }})
 on:
   workflow_dispatch:
     inputs:
-      release_tag:
-        description: Published release tag
+      mode:
+        description: Direct installer or live GitHub update
+        type: choice
+        options: [direct, live]
         required: true
+      target_sha256:
+        description: SHA-256 of the 7.2.11 installer
         type: string
-      sha256:
-        description: Expected SHA-256 of the Windows installer
         required: true
-        type: string
-permissions:
-  contents: read
+
 jobs:
   smoke:
     runs-on: windows-latest
-    timeout-minutes: 10
-    env:
-      GH_TOKEN: ${{ github.token }}
-      RELEASE_TAG: ${{ inputs.release_tag }}
-      INSTALLER_SHA256: ${{ inputs.sha256 }}
+    timeout-minutes: 13
+    permissions:
+      contents: read
     steps:
-      - name: Verify, install and start Sonar Hub
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Download and verify the Windows installers
         shell: pwsh
+        env:
+          TEST_MODE: ${{ inputs.mode }}
+          TARGET_SHA256: ${{ inputs.target_sha256 }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $testRoot = Join-Path $env:RUNNER_TEMP 'sonar-hub-smoke'
-          New-Item -ItemType Directory -Path $testRoot | Out-Null
-          gh release download $env:RELEASE_TAG --repo $env:GITHUB_REPOSITORY --pattern '*Windows-x64-Setup.exe' --dir $testRoot
-          if ($LASTEXITCODE -ne 0) { throw 'Release download failed' }
-          $installer = Get-ChildItem -LiteralPath $testRoot -Filter '*Windows-x64-Setup.exe'
-          if ($installer.Count -ne 1) { throw 'Expected one installer' }
-          if ((Get-FileHash -Algorithm SHA256 -LiteralPath $installer.FullName).Hash -ne $env:INSTALLER_SHA256) { throw 'Installer checksum mismatch' }
-          $destination = Join-Path $testRoot 'installed'
-          $setup = Start-Process -FilePath $installer.FullName -ArgumentList @('/S', "/D=$destination") -Wait -PassThru
-          if ($setup.ExitCode -ne 0) { throw "Installer exited $($setup.ExitCode)" }
-          $application = Join-Path $destination 'Sonar Hub.exe'
-          if (!(Test-Path -LiteralPath $application)) { throw 'Sonar Hub.exe is missing after install' }
+          $work = Join-Path $env:RUNNER_TEMP 'sonar-ota-fixture'
+          New-Item -ItemType Directory -Path $work | Out-Null
+          function Get-Installer($Version, $Name, $Sha) {
+            if ($Sha -notmatch '^[0-9a-f]{64}$') { throw 'Invalid installer hash' }
+            $path = Join-Path $work $Name
+            $url = "https://github.com/tiriviri61/sonar-hub/releases/download/v$Version-windows/Sonar-Hub-$Version-Windows-x64-Setup.exe"
+            curl.exe --retry 2 -fsSL -o $path $url
+            if ($LASTEXITCODE -ne 0 -or (Get-FileHash $path -Algorithm SHA256).Hash -ne $Sha) { throw "Invalid Windows installer $Version" }
+          }
+          Get-Installer '7.2.10' 'baseline.exe' '47613eca25b1380b3bfcbc30d5319f5578ae221162a6e6544bbbfc568365c7a9'
+          Get-Installer '7.2.11' 'target.exe' $env:TARGET_SHA256
+
+      - name: Verify the Windows profile and restart behavior
+        shell: pwsh
+        env:
+          TEST_MODE: ${{ inputs.mode }}
+          DEBUG: 'Ferdium:App'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Add-Type -AssemblyName UIAutomationClient
+          Add-Type -AssemblyName UIAutomationTypes
+          $work = Join-Path $env:RUNNER_TEMP 'sonar-ota-fixture'
+          $destination = Join-Path $work 'installed'
+          $appPath = Join-Path $destination 'Sonar Hub.exe'
           $profile = Join-Path $env:APPDATA 'Ferdium Kisisel'
-          if (Test-Path -LiteralPath $profile) { throw 'The smoke test requires a clean profile' }
-          $app = Start-Process -FilePath $application -PassThru
+          $tabsFile = Join-Path $profile 'personal-tabs/session-v1.json'
+          $settingsFile = Join-Path $profile 'config/settings.json'
+          $fixture = Join-Path $env:GITHUB_WORKSPACE '.github/workflows/sonar-ota-fixture.mjs'
+          $requests = Join-Path $work 'requests.jsonl'
+          $allowCookie = Join-Path $work 'allow-cookie'
+          $electronLog = Join-Path $work 'electron.log'
+          $mainLog = Join-Path $work 'main.log'
+          if (Test-Path $profile) { throw 'Test requires a clean Windows profile' }
+
+          function Install-Sonar($File, $Version) {
+            $setup = Start-Process -FilePath (Join-Path $work $File) -ArgumentList @('/S', "/D=$destination") -Wait -PassThru
+            if ($setup.ExitCode -ne 0) { throw "$Version installer failed $($setup.ExitCode)" }
+            Assert-Version $Version
+          }
+
+          function Assert-Version($Version) {
+            $actual = (Get-Item -LiteralPath $appPath).VersionInfo.ProductVersion
+            if ($actual -notmatch "^$([regex]::Escape($Version))(?:\.0)?$") { throw "Expected $Version, found $actual" }
+          }
+
+          function Start-TestApp {
+            Start-Process -FilePath $appPath -ArgumentList @('--remote-debugging-port=19222', '--force-renderer-accessibility', '--enable-logging=stderr') -RedirectStandardError $electronLog -RedirectStandardOutput $mainLog -PassThru
+          }
+
+          function Stop-TestApp($Process) {
+            if (!$Process.HasExited) {
+              $null = $Process.CloseMainWindow()
+              if (!$Process.WaitForExit(15000)) { throw 'App did not shut down normally' }
+            }
+          }
+
+          function Assert-Profile {
+            $snapshot = Get-Content -LiteralPath $tabsFile -Raw | ConvertFrom-Json
+            $matchingService = $snapshot.contexts.services | Where-Object { $_.tabs.url -contains 'http://127.0.0.1:18765/second' } | Select-Object -First 1
+            $expected = @('http://127.0.0.1:18765/first', 'http://127.0.0.1:18765/second')
+            if (!$matchingService -or $matchingService.activeIndex -ne 1 -or ($matchingService.tabs.url -join ',') -ne ($expected -join ',')) {
+              throw 'Tab URLs, order or selected tab were lost'
+            }
+            if ($script:profileServiceId -and $matchingService.serviceId -ne $script:profileServiceId) {
+              throw 'Persistent service ID changed'
+            }
+            $script:profileServiceId = $matchingService.serviceId
+            $settings = Get-Content -LiteralPath $settingsFile -Raw | ConvertFrom-Json
+            if ($settings.universalDarkMode -ne $false -or !$settings.automaticUpdates) { throw 'Existing settings were lost' }
+          }
+
+          function Wait-ForRequest([bool]$Authenticated) {
+            $deadline = [DateTime]::UtcNow.AddSeconds(28)
+            do {
+              if (Test-Path -LiteralPath $requests) {
+                $events = Get-Content -LiteralPath $requests | ForEach-Object { $_ | ConvertFrom-Json }
+                if ($events | Where-Object { $_.page -eq '/second' -and (!$Authenticated -or $_.signedIn) }) { return }
+              }
+              Start-Sleep -Milliseconds 500
+            } until ([DateTime]::UtcNow -ge $deadline)
+            throw "Restored second tab did not reach the fixture server (required cookie: $Authenticated)"
+          }
+
+          function Click-RestartUpdate($Process) {
+            $deadline = [DateTime]::UtcNow.AddSeconds(140)
+            do {
+              $Process.Refresh()
+              if ($Process.HasExited) { throw 'App exited while checking for its update' }
+              if ($Process.MainWindowHandle -ne [IntPtr]::Zero) {
+                $window = [System.Windows.Automation.AutomationElement]::FromHandle($Process.MainWindowHandle)
+                $controls = $window.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+                $button = $controls | Where-Object {
+                  $_.Current.ControlType -eq [System.Windows.Automation.ControlType]::Button -and
+                  $_.Current.Name -match '^(Restart & install update|Yeniden Başlat ve Güncelleştirmeleri Kur)$'
+                } | Select-Object -First 1
+                if ($button) {
+                  $button.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+                  return
+                }
+              }
+              Start-Sleep -Seconds 2
+            } until ([DateTime]::UtcNow -ge $deadline)
+            throw 'Downloaded update did not show the restart button'
+          }
+
+          $server = Start-Process -FilePath node -ArgumentList @($fixture, 'server', $requests, $allowCookie) -PassThru
           try {
-            Start-Sleep -Seconds 18
-            $app.Refresh()
-            if ($app.HasExited) { throw "Sonar Hub exited $($app.ExitCode)" }
-            if (!(Test-Path -LiteralPath (Join-Path $profile 'window-state.json'))) { throw 'Application did not initialize its profile' }
-            Write-Host 'Windows x64 installer and first launch passed.'
+            New-Item -ItemType File -Path $allowCookie | Out-Null
+            Install-Sonar 'baseline.exe' '7.2.10'
+            $app = Start-TestApp
+            node $fixture seed
+            if ($LASTEXITCODE -ne 0) { throw 'Could not seed the 7.2.10 profile' }
+            Wait-ForRequest $true
+            Assert-Profile
+            Remove-Item -LiteralPath $allowCookie, $requests
+            Write-Host '7.2.10 created a local account, preference, two tabs and persistent login cookie.'
+
+            if ($env:TEST_MODE -eq 'direct') {
+              Stop-TestApp $app
+              Install-Sonar 'target.exe' '7.2.11'
+              $app = Start-TestApp
+              node $fixture design
+              if ($LASTEXITCODE -ne 0) { throw '7.2.11 did not display the expected tabs and original profile' }
+            } else {
+              Click-RestartUpdate $app
+              if (!$app.WaitForExit(25000)) { throw 'Old application stayed open after the restart button' }
+              if ($app.ExitCode -ne 0) { throw "Old application exit code: $($app.ExitCode)" }
+              Write-Host 'The old application exited cleanly before installation.'
+              $deadline = [DateTime]::UtcNow.AddSeconds(120)
+              do {
+                Start-Sleep -Seconds 1
+                $new = Get-Process -Name 'Sonar Hub' -ErrorAction SilentlyContinue | Where-Object { $_.Id -ne $app.Id -and $_.MainWindowHandle -ne [IntPtr]::Zero }
+              } until ($new -or [DateTime]::UtcNow -ge $deadline)
+              if (!$new) { throw 'NSIS did not restart Sonar Hub' }
+              Assert-Version '7.2.11'
+              Write-Host '7.2.10 downloaded 7.2.11 directly from GitHub and the UI restart button installed it and relaunched Sonar Hub.'
+            }
+            Wait-ForRequest $true
+            Assert-Profile
+            Write-Host 'The local account, original preference, both tab URLs and order, selected tab, and login cookie survived the 7.2.10 to 7.2.11 upgrade.'
+          } catch {
+            if (Test-Path $mainLog) { Get-Content -LiteralPath $mainLog -Tail 30 }
+            if (Test-Path $electronLog) { Get-Content -LiteralPath $electronLog | Select-String -Pattern 'DevTools listening|Checking for update|Found version|Download|NSIS|installer|updat.{0,20}error|signature|ERR_' | Select-Object -Last 24 }
+            if (Test-Path $requests) { Get-Content -LiteralPath $requests -Tail 12 }
+            throw
           } finally {
-            if (!$app.HasExited) { Stop-Process -Id $app.Id }
+            if ($server -and !$server.HasExited) { Stop-Process -Id $server.Id }
           }
