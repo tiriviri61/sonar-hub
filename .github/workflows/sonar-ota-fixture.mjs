@@ -99,7 +99,7 @@ if (operation === 'server') {
       assert.equal(state.appTheme, false);
       if (operation === 'design') {
         const tabs = await waitFor(() => evaluate(`(() => {
-          const strip = document.querySelector('.services__webview.is-active .service-tab-strip');
+          const strip = document.querySelector('.services__webview-wrapper.is-active .service-tab-strip');
           if (!strip) return null;
           const active = strip.querySelector('[role=tab][aria-selected=true]');
           const newTab = strip.querySelector('button[aria-label="Yeni sekme aç"]');
@@ -110,9 +110,9 @@ if (operation === 'server') {
             radius: getComputedStyle(active.parentElement).borderRadius,
             actionWidth: newTab.getBoundingClientRect().width };
         })()`), 'Windows tab strip rendered');
-        assert.deepEqual(tabs, { count: 2, stripHeight: 32, radius: '8px', actionWidth: 28 });
+        assert.deepEqual(tabs, { count: 2, stripHeight: 32, radius: '9px', actionWidth: 28 });
         await evaluate(`(() => {
-          document.querySelector('.services__webview.is-active button[aria-label="Sekmelerde ara"]').click();
+          document.querySelector('.services__webview-wrapper.is-active button[aria-label="Sekmelerde ara"]').click();
           return true;
         })()`);
         await waitFor(() => evaluate(`document.activeElement?.getAttribute('aria-label') === 'Sekme ara'`), 'tab search focus');

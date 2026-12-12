@@ -9,7 +9,7 @@ on:
         options: [direct, live]
         required: true
       target_sha256:
-        description: SHA-256 of the 7.2.11 installer
+        description: SHA-256 of the 7.2.13 installer
         type: string
         required: true
 
@@ -27,6 +27,7 @@ jobs:
         shell: pwsh
         env:
           TEST_MODE: ${{ inputs.mode }}
+          GH_TOKEN: ${{ github.token }}
           TARGET_SHA256: ${{ inputs.target_sha256 }}
         run: |
           $ErrorActionPreference = 'Stop'
@@ -36,11 +37,15 @@ jobs:
             if ($Sha -notmatch '^[0-9a-f]{64}$') { throw 'Invalid installer hash' }
             $path = Join-Path $work $Name
             $url = "https://github.com/tiriviri61/sonar-hub/releases/download/v$Version-windows/Sonar-Hub-$Version-Windows-x64-Setup.exe"
-            curl.exe --retry 2 -fsSL -o $path $url
+            if ($env:TEST_MODE -eq 'direct' -and $Version -eq '7.2.13') {
+              gh release download v7.2.13-windows --repo $env:GITHUB_REPOSITORY --pattern 'Sonar-Hub-7.2.13-Windows-x64-Setup.exe' --output $path
+            } else {
+              curl.exe --retry 2 -fsSL -o $path $url
+            }
             if ($LASTEXITCODE -ne 0 -or (Get-FileHash $path -Algorithm SHA256).Hash -ne $Sha) { throw "Invalid Windows installer $Version" }
           }
-          Get-Installer '7.2.10' 'baseline.exe' '47613eca25b1380b3bfcbc30d5319f5578ae221162a6e6544bbbfc568365c7a9'
-          Get-Installer '7.2.11' 'target.exe' $env:TARGET_SHA256
+          Get-Installer '7.2.12' 'baseline.exe' 'd8e5a811dea206764fb63fcf955793cb96f4a98f4f025320e581e541a5ce00ac'
+          Get-Installer '7.2.13' 'target.exe' $env:TARGET_SHA256
 
       - name: Verify the Windows profile and restart behavior
         shell: pwsh
@@ -151,21 +156,21 @@ jobs:
           $server = Start-Process -FilePath node -ArgumentList @($fixture, 'server', $requests, $allowCookie) -PassThru
           try {
             New-Item -ItemType File -Path $allowCookie | Out-Null
-            Install-Sonar 'baseline.exe' '7.2.10'
+            Install-Sonar 'baseline.exe' '7.2.12'
             $app = Start-TestApp
             node $fixture seed
-            if ($LASTEXITCODE -ne 0) { throw 'Could not seed the 7.2.10 profile' }
+            if ($LASTEXITCODE -ne 0) { throw 'Could not seed the 7.2.12 profile' }
             Wait-ForRequest $true
             Wait-ForProfile
             Remove-Item -LiteralPath $allowCookie, $requests
-            Write-Host '7.2.10 created a local account, preference, two tabs and persistent login cookie.'
+            Write-Host '7.2.12 created a local account, preference, two tabs and persistent login cookie.'
 
             if ($env:TEST_MODE -eq 'direct') {
               Stop-TestApp $app
-              Install-Sonar 'target.exe' '7.2.11'
+              Install-Sonar 'target.exe' '7.2.13'
               $app = Start-TestApp
               node $fixture design
-              if ($LASTEXITCODE -ne 0) { throw '7.2.11 did not display the expected tabs and original profile' }
+              if ($LASTEXITCODE -ne 0) { throw '7.2.13 did not display the expected tabs and original profile' }
             } else {
               Click-RestartUpdate $app
               if (!$app.WaitForExit(25000)) { throw 'Old application stayed open after the restart button' }
@@ -177,12 +182,12 @@ jobs:
                 $new = Get-Process -Name 'Sonar Hub' -ErrorAction SilentlyContinue | Where-Object { $_.Id -ne $app.Id -and $_.MainWindowHandle -ne [IntPtr]::Zero }
               } until ($new -or [DateTime]::UtcNow -ge $deadline)
               if (!$new) { throw 'NSIS did not restart Sonar Hub' }
-              Assert-Version '7.2.11'
-              Write-Host '7.2.10 downloaded 7.2.11 directly from GitHub and the UI restart button installed it and relaunched Sonar Hub.'
+              Assert-Version '7.2.13'
+              Write-Host '7.2.12 downloaded 7.2.13 directly from GitHub and the UI restart button installed it and relaunched Sonar Hub.'
             }
             Wait-ForRequest $true
             Wait-ForProfile
-            Write-Host 'The local account, original preference, both tab URLs and order, selected tab, and login cookie survived the 7.2.10 to 7.2.11 upgrade.'
+            Write-Host 'The local account, original preference, both tab URLs and order, selected tab, and login cookie survived the 7.2.12 to 7.2.13 upgrade.'
           } catch {
             if (Test-Path $mainLog) { Get-Content -LiteralPath $mainLog -Tail 30 }
             if (Test-Path $electronLog) { Get-Content -LiteralPath $electronLog | Select-String -Pattern 'DevTools listening|Checking for update|Found version|Download|NSIS|installer|updat.{0,20}error|signature|ERR_' | Select-Object -Last 24 }
