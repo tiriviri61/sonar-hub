@@ -18,7 +18,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 13
     permissions:
-      contents: write
+      contents: read
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -27,7 +27,6 @@ jobs:
         shell: pwsh
         env:
           TEST_MODE: ${{ inputs.mode }}
-          GH_TOKEN: ${{ github.token }}
           TARGET_SHA256: ${{ inputs.target_sha256 }}
         run: |
           $ErrorActionPreference = 'Stop'
@@ -37,11 +36,7 @@ jobs:
             if ($Sha -notmatch '^[0-9a-f]{64}$') { throw 'Invalid installer hash' }
             $path = Join-Path $work $Name
             $url = "https://github.com/tiriviri61/sonar-hub/releases/download/v$Version-windows/Sonar-Hub-$Version-Windows-x64-Setup.exe"
-            if ($env:TEST_MODE -eq 'direct' -and $Version -eq '7.2.13') {
-              curl.exe --retry 2 -fsSL -H "Authorization: Bearer $env:GH_TOKEN" -H "Accept: application/octet-stream" -o $path "https://api.github.com/repos/$env:GITHUB_REPOSITORY/releases/assets/870914051"
-            } else {
-              curl.exe --retry 2 -fsSL -o $path $url
-            }
+            curl.exe --retry 2 -fsSL -o $path $url
             if ($LASTEXITCODE -ne 0 -or (Get-FileHash $path -Algorithm SHA256).Hash -ne $Sha) { throw "Invalid Windows installer $Version" }
           }
           Get-Installer '7.2.12' 'baseline.exe' 'd8e5a811dea206764fb63fcf955793cb96f4a98f4f025320e581e541a5ce00ac'
