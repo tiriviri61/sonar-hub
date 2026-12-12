@@ -38,7 +38,7 @@ jobs:
             $path = Join-Path $work $Name
             $url = "https://github.com/tiriviri61/sonar-hub/releases/download/v$Version-windows/Sonar-Hub-$Version-Windows-x64-Setup.exe"
             if ($env:TEST_MODE -eq 'direct' -and $Version -eq '7.2.13') {
-              gh release download v7.2.13-windows --repo $env:GITHUB_REPOSITORY --pattern 'Sonar-Hub-7.2.13-Windows-x64-Setup.exe' --output $path
+              curl.exe --retry 2 -fsSL -H "Authorization: Bearer $env:GH_TOKEN" -H "Accept: application/octet-stream" -o $path "https://api.github.com/repos/$env:GITHUB_REPOSITORY/releases/assets/870914051"
             } else {
               curl.exe --retry 2 -fsSL -o $path $url
             }
